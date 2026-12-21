@@ -1,16 +1,19 @@
 services:
   - type: web
     name: general-empire
-    runtime: static
-    buildCommand: echo "static site, nothing to build"
-    staticPublishPath: .
-    headers:
-      - path: /*
-        name: X-Content-Type-Options
-        value: nosniff
-      - path: /*
-        name: Referrer-Policy
-        value: strict-origin-when-cross-origin
-      - path: /index.html
-        name: Cache-Control
-        value: no-cache
+    runtime: node
+    plan: free
+    buildcommand: npm install 
+    startcommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+    -key: NODE_ENV
+    value: production
+    -key: SUPABASE_URL
+    sync: false
+    -key: SUPABASE_PUBLISHABLE_KEY
+    sync: false
+    -key: SUPABASE_SECRET_KEY
+    sync: false
+    -key: APP_URL
+    sync: false
