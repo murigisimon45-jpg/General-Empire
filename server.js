@@ -228,8 +228,13 @@ const publicDir = path.join(__dirname, 'public');
 app.use(express.static(publicDir));
 app.get('*', (req, res) => {
   if (req.path.startsWith('/api/')) return res.status(404).json({ error: 'API route not found' });
-  const indexFile = path.join(publicDir, 'index.html');
-  if (fs.existsSync(indexFile)) return res.sendFile(indexFile);
+  const frontendCandidates = [
+    path.join(publicDir, 'index.html'),
+    path.join(__dirname, 'index.html'),
+    path.join(__dirname, 'publicindex.html')
+  ];
+  const indexFile = frontendCandidates.find((file) => fs.existsSync(file));
+  if (indexFile) return res.sendFile(indexFile);
   res.send('General Empire backend is running. Add public/index.html to GitHub.');
 });
 
