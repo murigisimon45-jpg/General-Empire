@@ -22,7 +22,7 @@ const supabasePublic = missingEnv.length ? null : createClient(SUPABASE_URL, SUP
 const supabaseAdmin = missingEnv.length ? null : createClient(SUPABASE_URL, SUPABASE_SECRET_KEY, authOptions);
 
 app.disable('x-powered-by');
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '5mb' }));
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'same-origin');
@@ -96,8 +96,18 @@ async function requireUser(req, res, next) {
   }
 }
 
-app.get('/api/health', (req, res) => {
-  res.json({ ok: missingEnv.length === 0, service: 'general-empire-backend', missingEnv });
+app.get('/api/health', async (req, res) => {
+  if (missingEnv.length) {
+    return res.json({ ok: false, service: 'general-empire-backend', missingEnv, recordsApi: false });
+  }
+  const { error } = await supabaseAdmin.from('app_records').select('id').limit(1);
+  res.json({
+    ok: !error,
+    service: 'general-empire-backend',
+    missingEnv,
+    recordsApi: !error,
+    recordsError: error ? error.message : null
+  });
 });
 
 app.post('/api/auth/signup', requireBackend, async (req, res) => {
@@ -223,6 +233,186 @@ app.get('/api/transactions', requireBackend, requireUser, async (req, res) => {
   if (error) return res.status(500).json({ error: error.message });
   res.json({ transactions: data });
 });
+
+
+// ---------------------------------------------------------------------------
+// General Empire records adapter
+// The existing frontend already saves through POST "actions" with
+// records.list / records.create / records.replace / records.delete.
+// This adapter stores those exact records in Supabase, so the frontend,
+// mechanism, features and design stay exactly the same.
+// ---------------------------------------------------------------------------
+const RECORD_COLLECTIONS = new Set([
+  'general-empire-accounts',
+  'general-empire-progress',
+  'general-empire-session'
+]);
+const SINGLETON_COLLECTIONS = new Set([
+  'general-empire-progress',
+  'general-empire-session'
+]);
+
+function recordError(res, status, message) {
+  return res.status(status).json({ error: message });
+}
+
+function validRecordValue(value) {
+  return value && typeof value === 'object' && !Array.isArray(value);
+}
+
+async function listRecords(collection) {
+  const { data, error } = await supabaseAdmin
+    .from('app_records')
+    .select('id,value,created_at,updated_at')
+    .eq('collection', collection)
+    .order('created_at', { ascending: true })
+    .limit(1000);
+  if (error) throw error;
+  return data || [];
+}
+
+async function findRecord(collection, id) {
+  const { data, error } = await supabaseAdmin
+    .from('app_records')
+    .select('id,value,created_at,updated_at')
+    .eq('collection', collection)
+    .eq('id', String(id))
+    .maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
+async function handleRecordsAction(req, res) {
+  try {
+    const action = cleanText(req.body?.action, 80);
+    const args = req.body?.args && typeof req.body.args === 'object' ? req.body.args : {};
+    const collection = cleanText(args.collection, 120);
+
+    if (!RECORD_COLLECTIONS.has(collection)) {
+      return recordError(res, 400, 'Unknown record collection');
+    }
+
+    if (action === 'records.list') {
+      const records = await listRecords(collection);
+      return res.json({ data: { records: records.map((r) => ({ id: r.id, value: r.value })) } });
+    }
+
+    if (action === 'records.get') {
+      if (!args.id) return recordError(res, 400, 'Record id is required');
+      const record = await findRecord(collection, args.id);
+      return res.json({ data: record ? { id: record.id, value: record.value } : null });
+    }
+
+    if (action === 'records.create') {
+      if (!validRecordValue(args.value)) return recordError(res, 400, 'Record value must be an object');
+      if (JSON.stringify(args.value).length > 4000000) return recordError(res, 413, 'Record is too large');
+
+      const idempotencyKey = cleanText(args.idempotency_key, 240) || null;
+      if (idempotencyKey) {
+        const { data: existing, error } = await supabaseAdmin
+          .from('app_records')
+          .select('id,value')
+          .eq('collection', collection)
+          .eq('idempotency_key', idempotencyKey)
+          .maybeSingle();
+        if (error) throw error;
+        if (existing) return res.json({ data: { id: existing.id, value: existing.value } });
+      }
+
+      // Progress and session are single shared records in the existing game mechanism.
+      if (SINGLETON_COLLECTIONS.has(collection)) {
+        const existingRecords = await listRecords(collection);
+        if (existingRecords.length > 0) {
+          const existing = existingRecords[0];
+          if (collection === 'general-empire-session') {
+            const { data, error } = await supabaseAdmin
+              .from('app_records')
+              .update({ value: args.value, updated_at: new Date().toISOString() })
+              .eq('collection', collection)
+              .eq('id', existing.id)
+              .select('id,value')
+              .single();
+            if (error) throw error;
+            return res.json({ data: { id: data.id, value: data.value } });
+          }
+          return res.json({ data: { id: existing.id, value: existing.value } });
+        }
+      }
+
+      // Keep the existing account mechanism, but stop duplicate usernames/emails server-side.
+      if (collection === 'general-empire-accounts') {
+        const username = cleanText(args.value.username, 80).toLowerCase();
+        const email = cleanText(args.value.email, 160).toLowerCase();
+        if (!username || !email || !(args.value.passwordHash || args.value.password)) {
+          return recordError(res, 400, 'Account record is incomplete');
+        }
+        const accounts = await listRecords(collection);
+        if (accounts.some((r) => cleanText(r.value?.username, 80).toLowerCase() === username)) {
+          return recordError(res, 409, 'That username is already taken.');
+        }
+        if (accounts.some((r) => cleanText(r.value?.email, 160).toLowerCase() === email)) {
+          return recordError(res, 409, 'That email already has an account.');
+        }
+      }
+
+      const { data, error } = await supabaseAdmin
+        .from('app_records')
+        .insert({ collection, value: args.value, idempotency_key: idempotencyKey })
+        .select('id,value')
+        .single();
+      if (error) throw error;
+      return res.status(201).json({ data: { id: data.id, value: data.value } });
+    }
+
+    if (action === 'records.replace' || action === 'records.put') {
+      if (!args.id) return recordError(res, 400, 'Record id is required');
+      if (!validRecordValue(args.value)) return recordError(res, 400, 'Record value must be an object');
+      if (JSON.stringify(args.value).length > 4000000) return recordError(res, 413, 'Record is too large');
+
+      const id = cleanText(args.id, 240);
+      const existing = await findRecord(collection, id);
+      if (existing) {
+        const { data, error } = await supabaseAdmin
+          .from('app_records')
+          .update({ value: args.value, updated_at: new Date().toISOString() })
+          .eq('collection', collection)
+          .eq('id', id)
+          .select('id,value')
+          .single();
+        if (error) throw error;
+        return res.json({ data: { id: data.id, value: data.value } });
+      }
+
+      const { data, error } = await supabaseAdmin
+        .from('app_records')
+        .insert({ id, collection, value: args.value })
+        .select('id,value')
+        .single();
+      if (error) throw error;
+      return res.json({ data: { id: data.id, value: data.value } });
+    }
+
+    if (action === 'records.delete') {
+      if (!args.id) return recordError(res, 400, 'Record id is required');
+      const { error } = await supabaseAdmin
+        .from('app_records')
+        .delete()
+        .eq('collection', collection)
+        .eq('id', String(args.id));
+      if (error) throw error;
+      return res.json({ data: true });
+    }
+
+    return recordError(res, 400, 'Unknown records action');
+  } catch (error) {
+    const message = error?.message || 'Records request failed';
+    const status = /app_records|relation|schema cache/i.test(message) ? 500 : 500;
+    return recordError(res, status, message);
+  }
+}
+
+app.post('/actions', requireBackend, handleRecordsAction);
+app.post('/api/actions', requireBackend, handleRecordsAction);
 
 const publicDir = path.join(__dirname, 'public');
 app.use(express.static(publicDir));
