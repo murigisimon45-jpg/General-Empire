@@ -239,15 +239,12 @@ app.get('/api/transactions', requireBackend, requireUser, async (req, res) => {
 // General Empire records adapter
 // The existing frontend already saves through POST "actions" with
 // records.list / records.create / records.replace / records.delete.
-// This adapter stores those exact records in Supabase, so the frontend,
-// mechanism, features and design stay exactly the same.
+// Accounts and progress are stored in Supabase. Sessions are per-device in
+// the frontend and progress is separated by ownerUsername, so a new visitor
+// starts at Signup / Login / Play as Guest instead of the last account.
 // ---------------------------------------------------------------------------
 const RECORD_COLLECTIONS = new Set([
   'general-empire-accounts',
-  'general-empire-progress',
-  'general-empire-session'
-]);
-const SINGLETON_COLLECTIONS = new Set([
   'general-empire-progress',
   'general-empire-session'
 ]);
@@ -282,6 +279,42 @@ async function findRecord(collection, id) {
   return data;
 }
 
+
+function normalizeUsername(value) {
+  return cleanText(value, 80).toLowerCase();
+}
+
+async function legacySessionUsername() {
+  const sessions = await listRecords('general-empire-session');
+  return normalizeUsername(sessions[0]?.value?.username);
+}
+
+function progressOwner(record) {
+  return normalizeUsername(record?.value?.ownerUsername);
+}
+
+async function canAccessProgress(record, ownerUsername) {
+  const owner = normalizeUsername(ownerUsername);
+  if (!owner || !record) return false;
+  const recordOwner = progressOwner(record);
+  if (recordOwner) return recordOwner === owner;
+  // One-time migration: the old version had one unowned progress record and
+  // one global session. Only that old session's username may claim it.
+  return owner === await legacySessionUsername();
+}
+
+async function findProgressForOwner(ownerUsername) {
+  const owner = normalizeUsername(ownerUsername);
+  if (!owner) return null;
+  const records = await listRecords('general-empire-progress');
+  const owned = records.find((record) => progressOwner(record) === owner);
+  if (owned) return owned;
+  if (owner === await legacySessionUsername()) {
+    return records.find((record) => !progressOwner(record)) || null;
+  }
+  return null;
+}
+
 async function handleRecordsAction(req, res) {
   try {
     const action = cleanText(req.body?.action, 80);
@@ -293,19 +326,70 @@ async function handleRecordsAction(req, res) {
     }
 
     if (action === 'records.list') {
+      // Sessions belong to one browser/device only. Never return a shared
+      // session, otherwise every new visitor is logged into the last account.
+      if (collection === 'general-empire-session') {
+        return res.json({ data: { records: [] } });
+      }
+      if (collection === 'general-empire-progress') {
+        const ownerUsername = normalizeUsername(args.ownerUsername);
+        if (!ownerUsername) return res.json({ data: { records: [] } });
+        const record = await findProgressForOwner(ownerUsername);
+        return res.json({
+          data: { records: record ? [{ id: record.id, value: record.value }] : [] }
+        });
+      }
       const records = await listRecords(collection);
       return res.json({ data: { records: records.map((r) => ({ id: r.id, value: r.value })) } });
     }
 
     if (action === 'records.get') {
+      if (collection === 'general-empire-session') return res.json({ data: null });
       if (!args.id) return recordError(res, 400, 'Record id is required');
       const record = await findRecord(collection, args.id);
+      if (collection === 'general-empire-progress' && record &&
+          !(await canAccessProgress(record, args.ownerUsername))) {
+        return recordError(res, 403, 'That progress belongs to another account.');
+      }
       return res.json({ data: record ? { id: record.id, value: record.value } : null });
     }
 
     if (action === 'records.create') {
       if (!validRecordValue(args.value)) return recordError(res, 400, 'Record value must be an object');
       if (JSON.stringify(args.value).length > 4000000) return recordError(res, 413, 'Record is too large');
+
+      if (collection === 'general-empire-session') {
+        return res.json({ data: { id: 'local-session', value: args.value } });
+      }
+
+      if (collection === 'general-empire-progress') {
+        const ownerUsername = cleanText(args.ownerUsername || args.value.ownerUsername, 80);
+        if (!ownerUsername) return recordError(res, 400, 'Progress owner is required');
+        const value = { ...args.value, ownerUsername };
+        const existing = await findProgressForOwner(ownerUsername);
+        if (existing) {
+          const { data, error } = await supabaseAdmin
+            .from('app_records')
+            .update({ value, updated_at: new Date().toISOString() })
+            .eq('collection', collection)
+            .eq('id', existing.id)
+            .select('id,value')
+            .single();
+          if (error) throw error;
+          return res.json({ data: { id: data.id, value: data.value } });
+        }
+        const { data, error } = await supabaseAdmin
+          .from('app_records')
+          .insert({
+            collection,
+            value,
+            idempotency_key: cleanText(args.idempotency_key, 240) || `progress-${normalizeUsername(ownerUsername)}`
+          })
+          .select('id,value')
+          .single();
+        if (error) throw error;
+        return res.status(201).json({ data: { id: data.id, value: data.value } });
+      }
 
       const idempotencyKey = cleanText(args.idempotency_key, 240) || null;
       if (idempotencyKey) {
@@ -317,26 +401,6 @@ async function handleRecordsAction(req, res) {
           .maybeSingle();
         if (error) throw error;
         if (existing) return res.json({ data: { id: existing.id, value: existing.value } });
-      }
-
-      // Progress and session are single shared records in the existing game mechanism.
-      if (SINGLETON_COLLECTIONS.has(collection)) {
-        const existingRecords = await listRecords(collection);
-        if (existingRecords.length > 0) {
-          const existing = existingRecords[0];
-          if (collection === 'general-empire-session') {
-            const { data, error } = await supabaseAdmin
-              .from('app_records')
-              .update({ value: args.value, updated_at: new Date().toISOString() })
-              .eq('collection', collection)
-              .eq('id', existing.id)
-              .select('id,value')
-              .single();
-            if (error) throw error;
-            return res.json({ data: { id: data.id, value: data.value } });
-          }
-          return res.json({ data: { id: existing.id, value: existing.value } });
-        }
       }
 
       // Keep the existing account mechanism, but stop duplicate usernames/emails server-side.
@@ -365,12 +429,37 @@ async function handleRecordsAction(req, res) {
     }
 
     if (action === 'records.replace' || action === 'records.put') {
-      if (!args.id) return recordError(res, 400, 'Record id is required');
       if (!validRecordValue(args.value)) return recordError(res, 400, 'Record value must be an object');
       if (JSON.stringify(args.value).length > 4000000) return recordError(res, 413, 'Record is too large');
+      if (collection === 'general-empire-session') {
+        return res.json({ data: { id: 'local-session', value: args.value } });
+      }
+      if (!args.id) return recordError(res, 400, 'Record id is required');
 
       const id = cleanText(args.id, 240);
       const existing = await findRecord(collection, id);
+      if (collection === 'general-empire-progress') {
+        const ownerUsername = cleanText(args.ownerUsername || args.value.ownerUsername, 80);
+        if (!ownerUsername) return recordError(res, 400, 'Progress owner is required');
+        args.value = { ...args.value, ownerUsername };
+        if (existing && !(await canAccessProgress(existing, ownerUsername))) {
+          return recordError(res, 403, 'That progress belongs to another account.');
+        }
+        if (!existing) {
+          const owned = await findProgressForOwner(ownerUsername);
+          if (owned && String(owned.id) !== id) {
+            const { data, error } = await supabaseAdmin
+              .from('app_records')
+              .update({ value: args.value, updated_at: new Date().toISOString() })
+              .eq('collection', collection)
+              .eq('id', owned.id)
+              .select('id,value')
+              .single();
+            if (error) throw error;
+            return res.json({ data: { id: data.id, value: data.value } });
+          }
+        }
+      }
       if (existing) {
         const { data, error } = await supabaseAdmin
           .from('app_records')
@@ -393,7 +482,16 @@ async function handleRecordsAction(req, res) {
     }
 
     if (action === 'records.delete') {
+      if (collection === 'general-empire-session') {
+        return res.json({ data: true });
+      }
       if (!args.id) return recordError(res, 400, 'Record id is required');
+      if (collection === 'general-empire-progress') {
+        const existing = await findRecord(collection, args.id);
+        if (existing && !(await canAccessProgress(existing, args.ownerUsername))) {
+          return recordError(res, 403, 'That progress belongs to another account.');
+        }
+      }
       const { error } = await supabaseAdmin
         .from('app_records')
         .delete()
